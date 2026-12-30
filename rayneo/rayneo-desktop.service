@@ -1,0 +1,17 @@
+[Unit]
+Description=RayNeo Desktop v5 for Breezy KWin
+Requires=rayneo-desktop.socket
+Conflicts=xr-driver.service
+After=xr-driver.service rayneo-desktop.socket
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -BEsu %h/.local/share/breezy-rayneo/daemon.py
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+NoNewPrivileges=yes
+UMask=0077
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=default.target

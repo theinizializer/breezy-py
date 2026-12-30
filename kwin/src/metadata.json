@@ -1,0 +1,10 @@
+{
+    "KPackageStructure": "KWin/Effect",
+    "KPlugin": {
+        "Category": "Tools",
+        "Description": "Breezy Desktop XR Effect for RayNeo on Raspberry Pi 5",
+        "EnabledByDefault": true,
+        "License": "GPL",
+        "Name": "Breezy Desktop"
+    }
+}

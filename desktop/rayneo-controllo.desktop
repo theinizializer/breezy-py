@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RayNeo controls
+Name[it]=Controlla RayNeo
+Comment=Check USB and sensor status, enable XR or recenter the view
+Exec=breezy-rayneo --diagnosi
+Icon=utilities-system-monitor
+Terminal=false
+Categories=Utility;Qt;KDE;

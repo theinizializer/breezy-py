@@ -1,0 +1,172 @@
+#!/usr/bin/python3 -B
+"""Verifica locale di Breezy e del sensore RayNeo sul Raspberry."""
+import os,sys,time,subprocess as sp,ctypes,datetime,tempfile
+from pathlib import Path
+os.umask(0o077)
+HOME=Path.home()
+RD=HOME/'.local/share/breezy-rayneo'
+sys.path.insert(0,str(RD))
+LOG=HOME/'.local/state/breezy-rayneo'
+LOG.mkdir(mode=0o700,parents=True,exist_ok=True)
+report=LOG/'ultimo-controllo.txt'
+details=[]
+SVC='rayneo-desktop.service'
+SOCK='rayneo-desktop.socket'
+os.environ.setdefault('XDG_RUNTIME_DIR','/run/user/'+str(os.getuid()))
+os.environ['QT_PLUGIN_PATH']=str(HOME/'.local/lib/aarch64-linux-gnu/qt6/plugins')+(':'+os.environ['QT_PLUGIN_PATH'] if os.environ.get('QT_PLUGIN_PATH') else '')
+diagnose='--diagnosi' in sys.argv
+textonly='--test' in sys.argv
+
+def run(*command):
+    try:
+        job=sp.run(command,capture_output=True,timeout=8,text=True,errors='replace')
+        if job.returncode:
+            details.append(' '.join(command)+' → '+(job.stderr.strip()[:360] or str(job.returncode)))
+        return job.stdout.strip()
+    except (OSError,sp.SubprocessError) as e:
+        details.append(str(e)[:320])
+        return ''
+def manager(*args):return run('/usr/bin/systemctl','--user',*args)
+def ping():
+    try:
+        from client import request
+        state=request('retrieve_driver_state')
+        cfg=request('retrieve_config')
+        if isinstance(state,dict) and 'connected' in state and isinstance(cfg,dict) and 'external_mode' in cfg:
+            return state
+    except (OSError,ValueError,KeyError,ImportError,RuntimeError) as e:
+        msg=str(e)[:220]
+        if msg not in details:details.append(msg)
+    return None
+
+def wait_ready(seconds):
+    end=time.monotonic()+seconds
+    while True:
+        state=ping()
+        if state is not None or time.monotonic()>=end:return state
+        time.sleep(.15)
+
+def ensure():
+    state=ping()
+    if state is not None:return state
+    manager('reset-failed',SVC,SOCK)
+    manager('start',SVC)
+    state=wait_ready(2)
+    if state is not None:return state
+    manager('daemon-reload')
+    manager('stop',SVC,SOCK)
+    manager('reset-failed',SVC,SOCK)
+    manager('start',SOCK,SVC)
+    return wait_ready(3)
+
+def usb():
+    for path in Path('/sys/bus/usb/devices').glob('*/idVendor'):
+        try:
+            d=path.parent
+            if (path.read_text().strip(),(d/'idProduct').read_text().strip())!=('1bbb','af50'):continue
+            node=Path('/dev/bus/usb')/('%03d'%int((d/'busnum').read_text()))/('%03d'%int((d/'devnum').read_text()))
+            return str(node), os.access(node,os.R_OK|os.W_OK)
+        except (OSError,ValueError):pass
+    return '',False
+
+def kwin_effect(method='isEffectLoaded'):
+    answer=run('/usr/bin/qdbus6','org.kde.KWin','/Effects','org.kde.kwin.Effects.'+method,'breezy_desktop')
+    return answer.strip().lower()
+
+def command(choice):
+    from client import request
+    if choice=='center':
+        if not request('write_control_flags',{'recenter_screen':True}):
+            raise RuntimeError('Il servizio non ha confermato il ricentraggio.')
+        return 'Visuale ricentrata'
+    if choice not in ('on','off'):raise ValueError('Comando sconosciuto')
+    enable=choice=='on'
+    if enable:
+        if kwin_effect()!='true':
+            kwin_effect('loadEffect')
+            if kwin_effect()!='true':
+                raise RuntimeError('KWin non ha caricato Breezy Desktop. Verifica gli effetti del desktop in KDE.')
+        state=ping()
+        if not state or not state['connected']:
+            raise RuntimeError('Il sensore non sta più inviando dati. Riattiva gli occhiali.')
+    if not request('write_config',{'external_mode':['breezy_desktop'] if enable else []}):
+        raise RuntimeError('Il servizio non ha confermato il comando XR.')
+    for _ in range(10):
+        time.sleep(.09)
+        state=ping()
+        if state and state['enabled']==enable and state['streaming']==enable:
+            return 'XR attivo' if enable else 'XR disattivato'
+    raise RuntimeError('Cambio di modalità non confermato. Controlla il collegamento degli occhiali.')
+
+def shortcuts(state,message):
+    title=['/usr/bin/kdialog','--title','Controlla RayNeo']
+    options=['off','Disattiva XR','center','Ricentra la visuale'] if state['enabled'] else ['on','Attiva XR']
+    # The dialog stays open until the user chooses or closes it.
+    result=sp.run(title+['--menu',message,*options,'close','Chiudi'],capture_output=True,text=True)
+    choice=result.stdout.strip()
+    if result.returncode or choice not in ('on','off','center'):return
+    try:
+        text=command(choice)
+    except (OSError,ValueError,RuntimeError,KeyError,ImportError) as err:
+        sp.call(title+['--sorry',str(err)[:320]])
+    else:
+        sp.Popen(title+['--passivepopup',text,'3'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def check(state):
+    seen=set()
+    if diagnose and state:
+        end=time.monotonic()+7
+        while True:
+            dev,allowed=usb()
+            if dev:seen.add(dev)
+            if state['connected'] or time.monotonic()>end or (not seen and not dev and time.monotonic()>end-5.5):break
+            time.sleep(.35)
+            state=ping()
+            if state is None:break
+    dev,allowed=usb()
+    ok=state is not None
+    status='Servizio RayNeo attivo' if ok else 'Il servizio RayNeo non risponde'
+    message=[status]
+    try:
+        lib=ctypes.CDLL(str(RD/'libRayNeoArm.so'))
+        assert lib.rn_open and lib.rn_read and lib.rn_close
+    except (AssertionError,OSError,AttributeError) as e:
+        message.append('La libreria del sensore non si carica. Ripristina la copia ARM64.')
+        details.append(str(e));ok=False
+    if state and state['connected']:
+        message.append('Sensore connesso a '+str(state['hz'])+' Hz.')
+    elif len(seen)>1 or (state and state.get('usb_changes',0)>=2):
+        message.append('Gli occhiali si scollegano e si ricollegano. Mantienili attivi e controlla alimentazione, video e collegamento USB dell’adattatore.')
+    elif not dev:
+        message.append('Nessun RayNeo 1bbb:af50 rilevato sulla USB. Riattiva gli occhiali e controlla il cavo dati.')
+    elif not allowed:
+        message.append('USB rilevata senza permessi. Ricollega gli occhiali dopo l’accesso a KDE nella sessione locale.')
+    elif state:
+        message.append('USB rilevata. '+str(state.get('last_usb_issue') or state.get('status','Nessun dato.')))
+        message.append('Riattiva gli occhiali e apri di nuovo Breezy Desktop.')
+    else:
+        message.append('Occhiali rilevati sulla USB. Il servizio non ha risposto dopo il tentativo di riavvio.')
+    if not ok or diagnose:
+        details.append('KWin Breezy caricato = '+(kwin_effect() or 'nessuna risposta'))
+        try:details.append('Ultimo controllo del pannello = '+(LOG/'pannello.txt').read_text()[:250].strip())
+        except OSError:pass
+        details.append(manager('show',SVC,SOCK,'-p','Id,LoadState,ActiveState,SubState,Result,ExecMainStatus,NRestarts'))
+        details.append(run('/usr/bin/journalctl','--user','-b','--no-pager','-o','cat','-u',SVC,'-u',SOCK,'-n','16')[:3000])
+    details.append('USB '+(dev or 'assente')+' accessibile='+str(allowed))
+    lines=[datetime.datetime.now().astimezone().isoformat(),*message,*details]
+    with tempfile.NamedTemporaryFile('w',dir=LOG,delete=False) as f:f.write('\n'.join(lines)+'\n')
+    os.replace(f.name,report)
+    if textonly: print('\n'.join(message))
+    elif ok and diagnose and state and state['connected']:
+        shortcuts(state,'\n'.join(message)+'\n\nScegli un comando per il servizio RayNeo.')
+    elif not ok or diagnose:
+        run_dialog=['/usr/bin/kdialog','--title','Controlla RayNeo','--msgbox' if ok else '--sorry',
+                    '\n\n'.join(message)+'\n\nRapporto in '+str(report)]
+        sp.call(run_dialog)
+    return ok
+
+state=ensure()
+ok=check(state)
+if not (diagnose or textonly):
+    os.execv('/usr/bin/kcmshell6',['kcmshell6','breezy_desktop_config'])
+sys.exit(0 if ok else 1)

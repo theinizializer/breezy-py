@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.log
+*.so
+*.o
+*.pkg.tar.*
+*.src.tar.*
+/build/
+/pkg/
+/src/
+*.tar.gz
+.cache/
+compile_commands.json
